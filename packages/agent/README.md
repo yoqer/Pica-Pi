@@ -133,8 +133,8 @@ The last message in context must be `user` or `toolResult` (not `assistant`).
 | `tool_execution_start` | Tool begins |
 | `tool_execution_update` | Tool streams progress |
 | `tool_execution_end` | Tool completes |
-+
-+`Agent.subscribe()` listeners are awaited in registration order. `agent_end` means no more loop events will be emitted, but `await agent.waitForIdle()` and `await agent.prompt(...)` only settle after awaited `agent_end` listeners finish.
+
+`Agent.subscribe()` listeners are awaited in registration order. `agent_end` means no more loop events will be emitted, but `await agent.waitForIdle()` and `await agent.prompt(...)` only settle after awaited `agent_end` listeners finish.
 
 ## Agent Options
 
@@ -272,9 +272,12 @@ agent.thinkingBudgets = {
 ### Control
 
 ```typescript
-agent.abort();           // Cancel current operation
+agent.abort();             // Hard-abort the current run
+agent.interrupt();         // Mark the current run as interrupted
 await agent.waitForIdle(); // Wait for completion
 ```
+
+`agent.interrupt(): void` is a no-op when the agent is idle and is idempotent within a run. In the current implementation it only exposes interruption state to the loop configuration; graceful interruption semantics are added in later work.
 
 ### Events
 
