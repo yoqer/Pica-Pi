@@ -213,6 +213,13 @@ async function runLoop(
 	emit: AgentEventSink,
 	streamFn?: StreamFn,
 ): Promise<void> {
+	if (config.interruptSignal !== undefined && config.isInterrupted === undefined) {
+		throw new Error(
+			"interruptSignal requires isInterrupted to be provided. " +
+				"Without isInterrupted, the assistant stream will be interrupted but the loop will not exit after turn_end.",
+		);
+	}
+
 	let firstTurn = true;
 	let pendingMessages: AgentMessage[] = [];
 	let pendingMessagesKind: QueueKind | undefined;
@@ -594,10 +601,11 @@ async function executeToolCallsParallel(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ToolResultMessage[]> {
-	const results: ToolResultMessage[] = [];
-	const runnableCalls: PreparedToolCall[] = [];
+	const resultSlots: (ToolResultMessage | undefined)[] = new Array(toolCalls.length).fill(undefined);
+	const runnableCalls: { prepared: PreparedToolCall; index: number }[] = [];
 
-	for (const toolCall of toolCalls) {
+	for (let i = 0; i < toolCalls.length; i++) {
+		const toolCall = toolCalls[i];
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -607,33 +615,31 @@ async function executeToolCallsParallel(
 
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {
-			results.push(await emitToolCallOutcome(toolCall, preparation.result, preparation.isError, emit));
+			resultSlots[i] = await emitToolCallOutcome(toolCall, preparation.result, preparation.isError, emit);
 		} else {
-			runnableCalls.push(preparation);
+			runnableCalls.push({ prepared: preparation, index: i });
 		}
 	}
 
-	const runningCalls = runnableCalls.map((prepared) => ({
-		prepared,
-		execution: executePreparedToolCall(prepared, signal, emit),
+	const runningCalls = runnableCalls.map((entry) => ({
+		...entry,
+		execution: executePreparedToolCall(entry.prepared, signal, emit),
 	}));
 
 	for (const running of runningCalls) {
 		const executed = await running.execution;
-		results.push(
-			await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				running.prepared,
-				executed,
-				config,
-				signal,
-				emit,
-			),
+		resultSlots[running.index] = await finalizeExecutedToolCall(
+			currentContext,
+			assistantMessage,
+			running.prepared,
+			executed,
+			config,
+			signal,
+			emit,
 		);
 	}
 
-	return results;
+	return resultSlots.filter((slot): slot is ToolResultMessage => slot !== undefined);
 }
 
 type PreparedToolCall = {
