@@ -24,6 +24,15 @@ import type {
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
+type AssistantAbortState = {
+	signal: AbortSignal;
+	hardAborted: boolean;
+	interruptAborted: boolean;
+	cleanup: () => void;
+};
+
+type QueueKind = "steering" | "follow-up";
+
 /**
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
@@ -149,6 +158,50 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	);
 }
 
+function isRunInterrupted(config: AgentLoopConfig): boolean {
+	return config.isInterrupted?.() ?? false;
+}
+
+function getQueueCallbacks(config: AgentLoopConfig, kind: QueueKind) {
+	if (kind === "steering") {
+		return {
+			getMessages: config.getSteeringMessages,
+			requeueMessages: config.requeueSteeringMessages,
+		};
+	}
+	return {
+		getMessages: config.getFollowUpMessages,
+		requeueMessages: config.requeueFollowUpMessages,
+	};
+}
+
+function getInterruptedToolOutcome(config: AgentLoopConfig): ImmediateToolCallOutcome | undefined {
+	if (!isRunInterrupted(config)) {
+		return undefined;
+	}
+	return {
+		kind: "immediate",
+		result: createErrorToolResult("Tool execution was blocked: session interrupted"),
+		isError: true,
+	};
+}
+
+async function pollQueuedMessages(config: AgentLoopConfig, kind: QueueKind): Promise<AgentMessage[]> {
+	const { getMessages } = getQueueCallbacks(config, kind);
+	if (!getMessages) {
+		return [];
+	}
+	return (await getMessages()) || [];
+}
+
+function preserveQueuedMessages(config: AgentLoopConfig, kind: QueueKind, messages: AgentMessage[]): void {
+	if (messages.length === 0) {
+		return;
+	}
+	const { requeueMessages } = getQueueCallbacks(config, kind);
+	requeueMessages?.(messages);
+}
+
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
@@ -160,9 +213,40 @@ async function runLoop(
 	emit: AgentEventSink,
 	streamFn?: StreamFn,
 ): Promise<void> {
+	if (config.interruptSignal !== undefined && config.isInterrupted === undefined) {
+		throw new Error(
+			"interruptSignal requires isInterrupted to be provided. " +
+				"Without isInterrupted, the assistant stream will be interrupted but the loop will not exit after turn_end.",
+		);
+	}
+
 	let firstTurn = true;
-	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = [];
+	let pendingMessagesKind: QueueKind | undefined;
+
+	const consumePendingMessages = async () => {
+		for (const message of pendingMessages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			currentContext.messages.push(message);
+			newMessages.push(message);
+		}
+		pendingMessages = [];
+		pendingMessagesKind = undefined;
+	};
+
+	const requeuePendingMessages = () => {
+		if (pendingMessages.length > 0 && pendingMessagesKind !== undefined) {
+			preserveQueuedMessages(config, pendingMessagesKind, pendingMessages);
+			pendingMessages = [];
+			pendingMessagesKind = undefined;
+		}
+	};
+
+	if (!config.skipInitialSteeringPoll) {
+		pendingMessages = await pollQueuedMessages(config, "steering");
+		pendingMessagesKind = pendingMessages.length > 0 ? "steering" : undefined;
+	}
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
@@ -176,16 +260,7 @@ async function runLoop(
 				firstTurn = false;
 			}
 
-			// Process pending messages (inject before next assistant response)
-			if (pendingMessages.length > 0) {
-				for (const message of pendingMessages) {
-					await emit({ type: "message_start", message });
-					await emit({ type: "message_end", message });
-					currentContext.messages.push(message);
-					newMessages.push(message);
-				}
-				pendingMessages = [];
-			}
+			await consumePendingMessages();
 
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFn);
@@ -213,22 +288,143 @@ async function runLoop(
 
 			await emit({ type: "turn_end", message, toolResults });
 
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (isRunInterrupted(config)) {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
+
+			pendingMessages = await pollQueuedMessages(config, "steering");
+			pendingMessagesKind = pendingMessages.length > 0 ? "steering" : undefined;
+			if (pendingMessages.length > 0 && isRunInterrupted(config)) {
+				requeuePendingMessages();
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
 		}
 
 		// Agent would stop here. Check for follow-up messages.
-		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
+		const followUpMessages = await pollQueuedMessages(config, "follow-up");
+		pendingMessages = followUpMessages;
+		pendingMessagesKind = followUpMessages.length > 0 ? "follow-up" : undefined;
+		if (followUpMessages.length > 0 && isRunInterrupted(config)) {
+			requeuePendingMessages();
+			await emit({ type: "agent_end", messages: newMessages });
+			return;
+		}
 		if (followUpMessages.length > 0) {
-			// Set as pending so inner loop processes them
-			pendingMessages = followUpMessages;
 			continue;
 		}
 
-		// No more messages, exit
 		break;
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
+}
+
+function createAssistantAbortState(
+	hardSignal: AbortSignal | undefined,
+	interruptSignal: AbortSignal | undefined,
+): AssistantAbortState {
+	const controller = new AbortController();
+	const state: AssistantAbortState = {
+		signal: controller.signal,
+		hardAborted: false,
+		interruptAborted: false,
+		cleanup: () => {
+			if (hardSignal) {
+				hardSignal.removeEventListener("abort", onHardAbort);
+			}
+			if (interruptSignal) {
+				interruptSignal.removeEventListener("abort", onInterruptAbort);
+			}
+		},
+	};
+
+	const abortCombined = () => {
+		if (!controller.signal.aborted) {
+			controller.abort();
+		}
+	};
+
+	const onHardAbort = () => {
+		state.hardAborted = true;
+		abortCombined();
+	};
+
+	const onInterruptAbort = () => {
+		state.interruptAborted = true;
+		abortCombined();
+	};
+
+	if (hardSignal?.aborted) {
+		onHardAbort();
+	} else if (hardSignal) {
+		hardSignal.addEventListener("abort", onHardAbort, { once: true });
+	}
+
+	if (interruptSignal?.aborted) {
+		onInterruptAbort();
+	} else if (interruptSignal) {
+		interruptSignal.addEventListener("abort", onInterruptAbort, { once: true });
+	}
+
+	return state;
+}
+
+function normalizeAssistantStopReason(message: AssistantMessage, abortState: AssistantAbortState): AssistantMessage {
+	if (message.stopReason !== "aborted") {
+		return message;
+	}
+	if (abortState.hardAborted || !abortState.interruptAborted) {
+		return message;
+	}
+	return {
+		...message,
+		stopReason: "interrupted",
+		errorMessage: undefined,
+	};
+}
+
+function createInterruptedAssistantMessage(
+	config: AgentLoopConfig,
+	stopReason: "aborted" | "interrupted",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: config.model.api,
+		provider: config.model.provider,
+		model: config.model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				total: 0,
+			},
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+async function emitInterruptedAssistantMessage(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	abortState: AssistantAbortState,
+): Promise<AssistantMessage> {
+	const message = createInterruptedAssistantMessage(config, abortState.hardAborted ? "aborted" : "interrupted");
+	context.messages.push(message);
+	await emit({ type: "message_start", message: { ...message } });
+	await emit({ type: "message_end", message });
+	return message;
 }
 
 /**
@@ -242,92 +438,103 @@ async function streamAssistantResponse(
 	emit: AgentEventSink,
 	streamFn?: StreamFn,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
+	const assistantAbortState = createAssistantAbortState(signal, config.interruptSignal);
 
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
+	try {
+		let messages = context.messages;
+		if (config.transformContext) {
+			messages = await config.transformContext(messages, assistantAbortState.signal);
+		}
 
-	// Build LLM context
-	const llmContext: Context = {
-		systemPrompt: context.systemPrompt,
-		messages: llmMessages,
-		tools: context.tools,
-	};
+		if (assistantAbortState.signal.aborted) {
+			return emitInterruptedAssistantMessage(context, config, emit, assistantAbortState);
+		}
 
-	const streamFunction = streamFn || streamSimple;
+		const llmMessages = await config.convertToLlm(messages);
+		if (assistantAbortState.signal.aborted) {
+			return emitInterruptedAssistantMessage(context, config, emit, assistantAbortState);
+		}
 
-	// Resolve API key (important for expiring tokens)
-	const resolvedApiKey =
-		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
+		const llmContext: Context = {
+			systemPrompt: context.systemPrompt,
+			messages: llmMessages,
+			tools: context.tools,
+		};
 
-	const response = await streamFunction(config.model, llmContext, {
-		...config,
-		apiKey: resolvedApiKey,
-		signal,
-	});
+		const streamFunction = streamFn || streamSimple;
+		const resolvedApiKey =
+			(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
+		if (assistantAbortState.signal.aborted) {
+			return emitInterruptedAssistantMessage(context, config, emit, assistantAbortState);
+		}
 
-	let partialMessage: AssistantMessage | null = null;
-	let addedPartial = false;
+		const response = await streamFunction(config.model, llmContext, {
+			...config,
+			apiKey: resolvedApiKey,
+			signal: assistantAbortState.signal,
+		});
 
-	for await (const event of response) {
-		switch (event.type) {
-			case "start":
-				partialMessage = event.partial;
-				context.messages.push(partialMessage);
-				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
-				break;
+		let partialMessage: AssistantMessage | null = null;
+		let addedPartial = false;
 
-			case "text_start":
-			case "text_delta":
-			case "text_end":
-			case "thinking_start":
-			case "thinking_delta":
-			case "thinking_end":
-			case "toolcall_start":
-			case "toolcall_delta":
-			case "toolcall_end":
-				if (partialMessage) {
+		for await (const event of response) {
+			switch (event.type) {
+				case "start":
 					partialMessage = event.partial;
-					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({
-						type: "message_update",
-						assistantMessageEvent: event,
-						message: { ...partialMessage },
-					});
-				}
-				break;
+					context.messages.push(partialMessage);
+					addedPartial = true;
+					await emit({ type: "message_start", message: { ...partialMessage } });
+					break;
 
-			case "done":
-			case "error": {
-				const finalMessage = await response.result();
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = finalMessage;
-				} else {
-					context.messages.push(finalMessage);
+				case "text_start":
+				case "text_delta":
+				case "text_end":
+				case "thinking_start":
+				case "thinking_delta":
+				case "thinking_end":
+				case "toolcall_start":
+				case "toolcall_delta":
+				case "toolcall_end":
+					if (partialMessage) {
+						partialMessage = event.partial;
+						context.messages[context.messages.length - 1] = partialMessage;
+						await emit({
+							type: "message_update",
+							assistantMessageEvent: event,
+							message: { ...partialMessage },
+						});
+					}
+					break;
+
+				case "done":
+				case "error": {
+					const finalMessage = normalizeAssistantStopReason(await response.result(), assistantAbortState);
+					if (addedPartial) {
+						context.messages[context.messages.length - 1] = finalMessage;
+					} else {
+						context.messages.push(finalMessage);
+					}
+					if (!addedPartial) {
+						await emit({ type: "message_start", message: { ...finalMessage } });
+					}
+					await emit({ type: "message_end", message: finalMessage });
+					return finalMessage;
 				}
-				if (!addedPartial) {
-					await emit({ type: "message_start", message: { ...finalMessage } });
-				}
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
 			}
 		}
-	}
 
-	const finalMessage = await response.result();
-	if (addedPartial) {
-		context.messages[context.messages.length - 1] = finalMessage;
-	} else {
-		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
+		const finalMessage = normalizeAssistantStopReason(await response.result(), assistantAbortState);
+		if (addedPartial) {
+			context.messages[context.messages.length - 1] = finalMessage;
+		} else {
+			context.messages.push(finalMessage);
+			await emit({ type: "message_start", message: { ...finalMessage } });
+		}
+		await emit({ type: "message_end", message: finalMessage });
+		return finalMessage;
+	} finally {
+		assistantAbortState.cleanup();
 	}
-	await emit({ type: "message_end", message: finalMessage });
-	return finalMessage;
 }
 
 /**
@@ -395,10 +602,11 @@ async function executeToolCallsParallel(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ToolResultMessage[]> {
-	const results: ToolResultMessage[] = [];
-	const runnableCalls: PreparedToolCall[] = [];
+	const resultSlots: (ToolResultMessage | undefined)[] = new Array(toolCalls.length).fill(undefined);
+	const runnableCalls: { prepared: PreparedToolCall; index: number }[] = [];
 
-	for (const toolCall of toolCalls) {
+	for (let i = 0; i < toolCalls.length; i++) {
+		const toolCall = toolCalls[i];
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -408,33 +616,31 @@ async function executeToolCallsParallel(
 
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {
-			results.push(await emitToolCallOutcome(toolCall, preparation.result, preparation.isError, emit));
+			resultSlots[i] = await emitToolCallOutcome(toolCall, preparation.result, preparation.isError, emit);
 		} else {
-			runnableCalls.push(preparation);
+			runnableCalls.push({ prepared: preparation, index: i });
 		}
 	}
 
-	const runningCalls = runnableCalls.map((prepared) => ({
-		prepared,
-		execution: executePreparedToolCall(prepared, signal, emit),
+	const runningCalls = runnableCalls.map((entry) => ({
+		...entry,
+		execution: executePreparedToolCall(entry.prepared, signal, emit),
 	}));
 
 	for (const running of runningCalls) {
 		const executed = await running.execution;
-		results.push(
-			await finalizeExecutedToolCall(
-				currentContext,
-				assistantMessage,
-				running.prepared,
-				executed,
-				config,
-				signal,
-				emit,
-			),
+		resultSlots[running.index] = await finalizeExecutedToolCall(
+			currentContext,
+			assistantMessage,
+			running.prepared,
+			executed,
+			config,
+			signal,
+			emit,
 		);
 	}
 
-	return results;
+	return resultSlots.filter((slot): slot is ToolResultMessage => slot !== undefined);
 }
 
 type PreparedToolCall = {
@@ -485,6 +691,11 @@ async function prepareToolCall(
 		};
 	}
 
+	const preflightInterrupted = getInterruptedToolOutcome(config);
+	if (preflightInterrupted) {
+		return preflightInterrupted;
+	}
+
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
 		const validatedArgs = validateToolArguments(tool, preparedToolCall);
@@ -506,6 +717,12 @@ async function prepareToolCall(
 				};
 			}
 		}
+
+		const interruptedAfterHook = getInterruptedToolOutcome(config);
+		if (interruptedAfterHook) {
+			return interruptedAfterHook;
+		}
+
 		return {
 			kind: "prepared",
 			toolCall,

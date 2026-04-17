@@ -106,6 +106,12 @@ Tool execution mode is configurable:
 
 The `beforeToolCall` hook runs after `tool_execution_start` and validated argument parsing. It can block execution. The `afterToolCall` hook runs after tool execution finishes and before `tool_execution_end` and final tool result message events are emitted.
 
+`interrupt()` affects tool execution differently from `abort()`:
+
+- in `sequential` mode, the currently running tool is allowed to finish, and each later not-yet-started tool call is converted into an explicit error tool result
+- in `parallel` mode, any tool call already promoted into the runnable set is allowed to finish, while later tool calls that have not finished preflight become explicit error tool results
+- if all parallel tool calls have already been dispatched when interruption happens, they all finish normally and no blocked tool results are produced
+
 When you use the `Agent` class, assistant `message_end` processing is treated as a barrier before tool preflight begins. That means `beforeToolCall` sees agent state that already includes the assistant message that requested the tool call.
 
 ### continue() Event Sequence
@@ -133,8 +139,8 @@ The last message in context must be `user` or `toolResult` (not `assistant`).
 | `tool_execution_start` | Tool begins |
 | `tool_execution_update` | Tool streams progress |
 | `tool_execution_end` | Tool completes |
-+
-+`Agent.subscribe()` listeners are awaited in registration order. `agent_end` means no more loop events will be emitted, but `await agent.waitForIdle()` and `await agent.prompt(...)` only settle after awaited `agent_end` listeners finish.
+
+`Agent.subscribe()` listeners are awaited in registration order. `agent_end` means no more loop events will be emitted, but `await agent.waitForIdle()` and `await agent.prompt(...)` only settle after awaited `agent_end` listeners finish.
 
 ## Agent Options
 
@@ -272,9 +278,22 @@ agent.thinkingBudgets = {
 ### Control
 
 ```typescript
-agent.abort();           // Cancel current operation
+agent.abort();             // Hard-abort the current run
+agent.interrupt();         // Mark the current run as interrupted
 await agent.waitForIdle(); // Wait for completion
 ```
+
+`agent.interrupt(): void` is a no-op when the agent is idle and is idempotent within a run.
+
+When you interrupt an active run, the current assistant turn winds down gracefully:
+
+- the active assistant stream is stopped, and the finalized assistant message uses `stopReason: "interrupted"` if the stream was actually cut short
+- already-running tools are allowed to finish
+- remaining not-yet-started tool calls are blocked and emitted as error tool results
+- after the current turn emits `turn_end`, the run emits `agent_end` and returns to idle without starting another assistant turn
+- queued `steer()` and `followUp()` messages are not consumed by the interrupted run and remain available to the next `prompt()` or `continue()` call
+
+If you escalate from `interrupt()` to `abort()` before the current run settles, hard-abort semantics win and the finalized assistant message remains `aborted`.
 
 ### Events
 
@@ -326,6 +345,8 @@ When steering messages are detected after a turn completes:
 3. The LLM responds on the next turn
 
 Follow-up messages are checked only when there are no more tool calls and no steering messages. If any are queued, they are injected and another turn runs.
+
+If the run is interrupted before that next turn begins, the current turn still emits `turn_end`, but the loop stops before polling steering or follow-up queues again. Any queued steering or follow-up messages remain queued for the next `prompt()` or `continue()` call.
 
 ## Custom Message Types
 
