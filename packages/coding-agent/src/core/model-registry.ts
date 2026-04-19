@@ -648,9 +648,20 @@ export class ModelRegistry {
 				`model "${model.provider}/${model.id}"`,
 			);
 
+			const openRouterAttributionHeaders =
+				// Users can configure custom provider names in models.json
+				// while still routing requests through OpenRouter endpoints,
+				// so need to check both.
+				model.provider === "openrouter" || model.baseUrl.includes("openrouter.ai")
+					? ({
+							"HTTP-Referer": "https://pi.dev",
+							"X-OpenRouter-Title": "pi",
+						} as Record<string, string>)
+					: undefined;
+
 			let headers =
-				model.headers || providerHeaders || modelHeaders
-					? { ...model.headers, ...providerHeaders, ...modelHeaders }
+				openRouterAttributionHeaders || model.headers || providerHeaders || modelHeaders
+					? { ...openRouterAttributionHeaders, ...model.headers, ...providerHeaders, ...modelHeaders }
 					: undefined;
 
 			if (providerConfig?.authHeader) {
